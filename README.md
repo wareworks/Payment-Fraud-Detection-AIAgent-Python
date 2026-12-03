@@ -4,35 +4,53 @@ A reusable, application-agnostic fraud detection engine. The core is designed
 to remain independent of any host application's source code, database,
 payment gateway, cloud provider, or vendor.
 
-## Status
+## Current status: local prototype
 
-This repository is being built incrementally. Phases 1–5 establish the
-package foundation, domain values, versioned v1 contracts, an
-application-level transaction-analysis pipeline, configurable rules, weighted
-risk scoring, and a separate policy service. Phase 6 adds a FastAPI transport
-adapter for transaction analysis and health/readiness endpoints. Production
-persistence, external integrations, and payment action execution remain in
-progress. Phase 7 adds repository ports and a read-only SQLite reference
-adapter; PostgreSQL, SQL Server, and MongoDB drivers/adapters are not yet
-implemented. Phase 8 adds an explicitly authorized, in-memory mock
-payment-action adapter. It is disabled by default and has no access to a real
-gateway or host application. Phase 9 adds provider-neutral alert routing and
-an in-memory mock notification provider; no external notification integration
-is configured or implemented. Phase 10 adds a fail-closed API-key boundary for analysis
-requests. Later hardening adds tenant-bound API keys and per-tenant
-rule/scoring/policy component selection for analysis and cases. Shared-key
-analysis requires an explicit single-tenant development opt-in. Roles, key
-lifecycle management, dynamic tenant configuration, and deployment security
-controls are not implemented. Phase 11 adds a
-versioned event envelope, provider port, bounded in-memory provider, and
-idempotent consumer with explicit retry outcomes. No external broker adapter
-is implemented. Phase 12 adds tenant-scoped fraud case creation, reads, and
-audited lifecycle transitions using an in-memory repository; persistence is
-not durable and multi-tenant authentication requires a trusted, tenant-bound
-API key. Phase 13 adds a provider-neutral gateway port and a
-deterministic in-memory mock for authorization, capture, holds, release,
-blocking, refunds, and chargebacks. It uses synthetic references only and is
-not connected to real payment providers or fraud decisions.
+This repository contains a reusable Python fraud-analysis core and a
+Docker-first, synthetic-only web demo. The core includes versioned request
+contracts, configurable deterministic rules and risk scoring, a policy layer,
+tenant-bound API authentication, case and event-processing ports, and
+mock/reference adapters. The demo provides a payment form, persisted synthetic
+attempt/event/outbox history, and an optional asynchronous Qwen3:8B advisory
+whose recommendation is displayed separately from deterministic policy.
+
+This is an early prototype for review, not an enterprise-ready fraud service.
+The demo has no real payment gateway, email delivery, or production customer
+data. Its model suggestion cannot authorize or execute payment actions; the
+simulated payment result is controlled by deterministic policy and a mock
+gateway. PostgreSQL/SQL Server/MongoDB, external event brokers and notification
+providers, production identity/key lifecycle, deployment controls, velocity
+analysis, and calibrated production fraud models are not implemented. The
+case, alert, and audit adapters are in-memory; demo payment/event/outbox
+records are local SQLite data. See the [architecture guide](docs/architecture.md)
+and [demo limitations](docs/local-demo.md#safety-and-limitations).
+
+## Get and run this branch
+
+Clone the prototype branch:
+
+```shell
+git clone --branch wareworks-fraud-platform-foundation --single-branch https://github.com/wareworks/Python-PaymentFraudDetection-Agent.git
+cd Python-PaymentFraudDetection-Agent
+```
+
+Run the local web demo with Docker Compose; the host needs Docker Compose v2
+and a browser, not Python:
+
+```shell
+docker compose up --build
+```
+
+Open [http://127.0.0.1:8000/demo](http://127.0.0.1:8000/demo). The demo
+application is built and run by this repository's `Dockerfile` and
+`compose.yaml`; these files do not create or configure Ollama. Automatic LLM
+advice expects the already-running host Ollama service and the `qwen3:8b`
+model. Inference was measured at about 87 seconds cold and 19.7 seconds warm
+on the inspected CPU-only Ollama setup, so advice is asynchronous and may be
+slow. If Ollama is unavailable or returns invalid output, the UI falls back to
+manual review. For setup, smoke checks, data persistence, model configuration,
+and teardown, see [the local demo guide](docs/local-demo.md) and
+[the local LLM guide](docs/local-llm-advisory.md).
 
 ## Requirements
 
