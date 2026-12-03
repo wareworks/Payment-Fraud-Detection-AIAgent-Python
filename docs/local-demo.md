@@ -2,12 +2,11 @@
 
 The demo is a small local web application for exercising the existing fraud
 analysis pipeline, tenant-scoped case service, mock notification provider, and
-mock payment gateway together. The page is a synthetic payment form, not a
-scenario picker: users enter a bounded amount and synthetic references, select
-a mock payment method and demo region, and optionally set generated device or
-network risk signals. The server maps those safe fields to the existing
-transaction contract and generates all payment, transaction, device, and
-network identifiers. It never accepts card numbers, CVVs, real customer data,
+mock payment gateway together. The page is a synthetic payment form: users enter a bounded amount and synthetic
+references and choose a device and source IP address, as a host application would
+report them. The agent derives every risk signal itself. The server maps those safe
+fields to the transaction contract and generates the payment and transaction
+identifiers. It never accepts card numbers, CVVs, real customer data,
 arbitrary IP addresses, or external provider credentials.
 
 ## Run with Docker
@@ -121,39 +120,51 @@ remove its `.payment-fraud-demo` directory to reset records. Restarting without
 removing the corresponding storage preserves prior payment/event/outbox
 records and continues the synthetic transaction sequence.
 
-## Use the synthetic payment form
+## Use the demo
 
-Submit an invented amount from USD 0.01 to 100,000, choose one of the fixed
-synthetic customer references, mock payment methods, and synthetic regions.
-The optional new-device and VPN/proxy checkboxes create server-side test
-signals; the latter uses a reserved documentation IP rather than the browser's
-network address. Arbitrary customer text and extra fields are rejected.
+The page has three parts.
 
-For a simple allowed payment, keep the default amount and region with both
-signals unchecked. To exercise stronger deterministic rules, use an amount
-above the configured high-value threshold, select **Test region · XZ risk
-signal**, and check both optional signals. The result area presents the
-deterministic decision, score, matched reasons, mock payment status, synthetic
-region, attempts, event history, case/alert, local email outbox, and event-file
-projection status. The LLM recommendation appears separately when its
-background job finishes. Expand **Inspect v1 transaction request JSON** to
-view/copy the sanitized contract body and **Inspect minimized Ollama input
-JSON** to view/copy the exact derived features supplied to the advisory. These
-are separate from the deterministic rule IDs/results. **Inspect agent, policy,
-and mock-action JSON** exposes the validated agent flag, deterministic
-decision, and simulated payment outcome as distinct layers.
-The form runs the v1
-request object through the local pipeline directly; it does not make an
-additional HTTP request to `/api/v1/fraud/analyze` or expose its API key. The
-normal `/api/v1/fraud/analyze` endpoint remains deterministic.
+**How the agent detects fraud** shows the rules, their points and the score bands.
 
-The results include the decision, score, matched rules and reasons, mock
-gateway operation outcomes and status, a synthetic region, persisted attempts
-and events, and the local email-outbox notification. A non-allow decision also
-includes the in-memory case, its initial audit event, and mock alert-delivery
-outcome. The baseline does not create a case or alert. Cases and mock alerts
-are process-local; payment rows, attempts, events, and the email outbox persist
-in the demo-owned SQLite database. All IDs and context values are synthetic.
+**Payment details** is a form of raw facts: amount, currency (USD, EUR, GBP, INR),
+customer, payment method, billing country, the device used and the source IP address.
+It has no "VPN" or "new device" switches. The agent looks the IP up, checks whether
+the device appeared in the customer's approved payments, counts recent attempts and
+compares the amount with the customer's average. The five example buttons fill the
+form and submit it.
+
+Each customer starts with six approved payments (about USD 77 on average) on a usual
+laptop and phone, so the history rules have something to compare with. History is
+stored in `history.sqlite3` next to the demo database.
+
+| Example | What the agent finds | Expected |
+| --- | --- | --- |
+| Normal purchase | nothing | ALLOW, 0 |
+| Unusually large | over the limit, about 96x the usual amount | REVIEW, 60 |
+| Account takeover | new device, 23x usual, IP country differs from billing | BLOCK, 90 |
+| High-risk country | IP in `XZ`, differs from billing | REVIEW, 60 |
+| Proxy IP | proxy network, IP country differs from billing | REVIEW, 45 |
+
+The result shows the decision and score, a **score breakdown** (each rule, the evidence
+and its points), **what the agent worked out by itself**, the mock payment timeline,
+events, the case and alert, the email outbox and the LLM advisory with elapsed time.
+**Inspect v1 transaction request JSON** shows the raw body a host would POST to
+`/api/v1/fraud/analyze`; it contains no derived signals. **Inspect minimized Ollama
+input JSON** shows the exact features sent to the model, and **Inspect agent, policy,
+and mock-action JSON** shows the three layers separately.
+
+**Production traffic simulator** sends 12 to 40 payments through the same pipeline: normal
+purchases mixed with four hidden fraud patterns (card testing, account takeover,
+unusually large purchase, payment from a high-risk country). The payments carry no
+labels. The table shows the simulator's hidden truth next to the agent's decision, and
+the summary reports fraud patterns caught, fraud payments flagged and normal payments
+wrongly flagged. The simulator does not call the LLM.
+
+The form runs the request through the local pipeline directly and does not make an
+extra HTTP request to `/api/v1/fraud/analyze`. That endpoint uses the same pipeline.
+Cases and mock alerts are process-local; payment rows, attempts, events, the email
+outbox and the detection history persist in the demo-owned directory. All IDs and
+context values are synthetic.
 
 ## Safety and limitations
 
@@ -174,8 +185,9 @@ in the demo-owned SQLite database. All IDs and context values are synthetic.
 - The mock gateway, cases, alerts, and audit history are process-local and
   disappear when the server stops. SQLite payment/attempt/event/outbox rows
   persist only in the demo-owned directory. Outcomes are illustrative.
-- The current rules inspect only supplied context and configured thresholds.
-  Velocity analysis, linked-identity analysis, real geolocation, provider
-  sandbox integrations, and production risk calibration are not implemented.
+- The rules are hand-set and the IP data is an invented table. Linked-identity
+  analysis (shared devices or cards across customers), impossible-travel checks,
+  real geolocation, learning from case outcomes, provider sandbox integrations
+  and production risk calibration are not implemented.
 - This is a local testing aid, not a payment processor, compliance control, or
   production-ready fraud decision system.

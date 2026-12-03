@@ -32,10 +32,17 @@ FORM_PAYMENT = {
     "currency": "USD",
     "customer_reference": "demo-customer-001",
     "payment_method": "mock_card",
-    "region": "west",
-    "new_device": False,
-    "vpn_or_proxy": False,
+    "device": "laptop",
+    "source_ip": "198.51.100.20",
+    "billing_country": "US",
 }
+RISKY_PAYMENT = {
+    **FORM_PAYMENT,
+    "amount": "7500.00",
+    "device": "unseen",
+    "source_ip": "192.0.2.50",
+}
+RISKY_RULES = ["R002", "R006", "R014", "R021", "R022"]
 
 
 class BlockingAdvisoryModel:
@@ -93,7 +100,9 @@ def test_demo_page_is_local_and_does_not_expose_api_key(tmp_path: Path) -> None:
     response = client.get("/demo")
 
     assert response.status_code == 200
-    assert "Test a synthetic payment" in response.text
+    assert "Watch the agent spot fraud on its own" in response.text
+    assert "Production traffic simulator" in response.text
+    assert "R020" in response.text
     assert 'id="payment-form"' in response.text
     assert 'name="customer_reference"' in response.text
     assert "fetch(\"/demo/payment\"" in response.text
@@ -104,7 +113,8 @@ def test_demo_page_is_local_and_does_not_expose_api_key(tmp_path: Path) -> None:
     assert "data-copy-target" in response.text
     assert "data-copy-target=\"advisory-response-json\"" in response.text
     assert "responseJson.textContent = job.response_json" in response.text
-    assert "What signals does this form provide?" in response.text
+    assert "How the agent detects fraud" in response.text
+    assert "<!--RULES_TABLE-->" not in response.text
     assert "Matched rules:" in response.text
     assert "card number" in response.text.lower()
     assert "cvv" in response.text.lower()
@@ -135,7 +145,11 @@ def test_synthetic_payment_form_runs_and_rejects_sensitive_or_invalid_fields(
     )
     unsupported_currency = client.post(
         "/demo/payment",
-        json={**FORM_PAYMENT, "currency": "EUR"},
+        json={**FORM_PAYMENT, "currency": "JPY"},
+    )
+    claimed_signal = client.post(
+        "/demo/payment",
+        json={**FORM_PAYMENT, "new_device": False},
     )
     over_precision = client.post(
         "/demo/payment",
@@ -146,7 +160,7 @@ def test_synthetic_payment_form_runs_and_rejects_sensitive_or_invalid_fields(
     result = accepted.json()["result"]
     assert result["decision"]["decision"] == "ALLOW"
     assert result["payment"]["amount_minor"] == 12_500
-    assert result["payment"]["region"] == "demo-region-west"
+    assert result["payment"]["region"] == "ip-US"
     assert result["gateway_operations"][-1]["operation"] == "CAPTURE"
     assert accepted.json()["advisory_job"]["status"] == "DISABLED"
     transaction_request = accepted.json()["transaction_request"]
@@ -162,6 +176,7 @@ def test_synthetic_payment_form_runs_and_rejects_sensitive_or_invalid_fields(
             extra_card_data,
             invalid_reference,
             unsupported_currency,
+            claimed_signal,
             over_precision,
         )
     )
@@ -169,36 +184,34 @@ def test_synthetic_payment_form_runs_and_rejects_sensitive_or_invalid_fields(
     assert "cvv" not in accepted.text.lower()
 
 
-def test_synthetic_form_maps_risk_fields_to_deterministic_policy(
+def test_agent_derives_risk_signals_from_raw_payment_facts(
     tmp_path: Path,
 ) -> None:
     client = build_client(tmp_path)
 
-    response = client.post(
-        "/demo/payment",
-        json={
-            **FORM_PAYMENT,
-            "amount": "7500.00",
-            "region": "xz_test",
-            "new_device": True,
-            "vpn_or_proxy": True,
-        },
-    )
+    response = client.post("/demo/payment", json=RISKY_PAYMENT)
 
     assert response.status_code == 200
     result = response.json()["result"]
     assert result["decision"]["decision"] == "BLOCK"
-    assert result["decision"]["risk_assessment"]["triggered_rule_ids"] == [
-        "R002",
-        "R006",
-        "R014",
-        "R016",
-    ]
+    assert (
+        result["decision"]["risk_assessment"]["triggered_rule_ids"] == RISKY_RULES
+    )
     assert result["payment"]["payment_status"] == "BLOCKED"
-    assert result["payment"]["region"] == "demo-region-xz-test"
+    assert result["payment"]["region"] == "ip-XZ"
     assert result["case"]["status"] == "OPEN"
     assert result["alert"]["status"] == "DELIVERED"
     assert result["email_outbox"]["status"] == "QUEUED"
+    assert [item["rule_id"] for item in result["score_breakdown"]] == RISKY_RULES
+    assert sum(item["points"] for item in result["score_breakdown"]) >= 100
+    signals = result["derived_signals"]
+    assert signals["device_is_new"] is True
+    assert signals["ip_country"] == "XZ"
+    assert signals["billing_country"] == "US"
+    assert signals["approved_history_count"] == 6
+    request_context = response.json()["transaction_request"]["context"]
+    assert "derived_signals" not in request_context["metadata"]
+    assert request_context["device"].get("is_new") is None
 
 
 def test_prompt_like_customer_text_is_rejected_before_model_submission(
@@ -296,12 +309,9 @@ def test_risky_scenario_returns_case_audit_alert_and_mock_block(
     result = response.json()
     assert result["decision"]["decision"] == "BLOCK"
     assert result["decision"]["risk_assessment"]["risk_score"] == 100
-    assert result["decision"]["risk_assessment"]["triggered_rule_ids"] == [
-        "R002",
-        "R006",
-        "R014",
-        "R016",
-    ]
+    assert (
+        result["decision"]["risk_assessment"]["triggered_rule_ids"] == RISKY_RULES
+    )
     assert result["gateway_operations"][-1]["operation"] == (
         GatewayOperation.BLOCK.value
     )
@@ -375,33 +385,24 @@ def test_form_submission_starts_background_advisory_without_changing_payment(
     )
     with TestClient(app, client=("127.0.0.1", 12345)) as client:
         try:
-            response = client.post(
-                "/demo/payment",
-                json={
-                    **FORM_PAYMENT,
-                    "amount": "7500.00",
-                    "region": "xz_test",
-                    "new_device": True,
-                    "vpn_or_proxy": True,
-                },
-            )
+            response = client.post("/demo/payment", json=RISKY_PAYMENT)
             assert response.status_code == 200
             submission = response.json()
             assert submission["advisory_job"]["status"] == "PENDING"
             request_body = submission["transaction_request"]
             assert request_body["tenant_id"] == "local-demo"
             assert request_body["customer_id"] == "demo-customer-001"
-            assert request_body["context"]["ip"]["ip_address"] == "198.51.100.10"
+            assert request_body["context"]["ip"]["ip_address"] == "192.0.2.50"
             feature_preview = submission["advisory_job"]["model_features"]
             assert feature_preview == {
                 "deterministic_decision": "BLOCK",
                 "deterministic_recommendation": "BLOCK_PAYMENT",
                 "risk_score": 100,
                 "risk_level": "CRITICAL",
-                "triggered_rule_count": 4,
+                "triggered_rule_count": 5,
                 "high_amount_signal": True,
                 "new_device_signal": True,
-                "network_risk_signal": True,
+                "network_risk_signal": False,
                 "location_signal": True,
             }
             assert model.started.wait(timeout=1)
@@ -523,16 +524,7 @@ def test_unavailable_background_advisory_preserves_block_floor(
         automatic_advisory=True,
     )
     with TestClient(app, client=("127.0.0.1", 12345)) as client:
-        submission_response = client.post(
-            "/demo/payment",
-            json={
-                **FORM_PAYMENT,
-                "amount": "7500.00",
-                "region": "xz_test",
-                "new_device": True,
-                "vpn_or_proxy": True,
-            },
-        )
+        submission_response = client.post("/demo/payment", json=RISKY_PAYMENT)
         assert submission_response.status_code == 200
         submission = submission_response.json()
         completed = wait_for_advisory_job(
@@ -598,7 +590,7 @@ def test_demo_persists_payment_attempts_events_and_email_outbox(
     assert response.status_code == 200
     result = response.json()
     assert result["payment"]["payment_status"] == "BLOCKED"
-    assert result["payment"]["region"] == "demo-region-xz-test"
+    assert result["payment"]["region"] == "ip-XZ"
     assert result["payment"]["tenant_id"] == "local-demo"
     assert [attempt["operation"] for attempt in result["attempts"]] == [
         "AUTHORIZE",
@@ -630,12 +622,12 @@ def test_demo_persists_payment_attempts_events_and_email_outbox(
     projected_events = [
         json.loads(line) for line in event_path.read_text(encoding="utf-8").splitlines()
     ]
-    assert payment == ("BLOCKED", "demo-region-xz-test")
+    assert payment == ("BLOCKED", "ip-XZ")
     assert attempt_count == 2
     assert event_count == 2
     assert outbox == ("QUEUED", "fraud-ops@example.invalid")
     assert len(projected_events) == 2
-    assert all(event["region"] == "demo-region-xz-test" for event in projected_events)
+    assert all(event["region"] == "ip-XZ" for event in projected_events)
     assert "card_number" not in event_path.read_text(encoding="utf-8")
     assert "cvv" not in event_path.read_text(encoding="utf-8").lower()
 
@@ -774,3 +766,43 @@ def test_public_analysis_api_uses_ephemeral_tenant_key(tmp_path: Path) -> None:
 def test_demo_api_key_must_meet_api_key_configuration_requirements() -> None:
     with pytest.raises(ValidationError):
         create_demo_app(api_key="too-short")
+
+
+def test_traffic_simulator_lets_the_agent_find_fraud_without_labels(
+    tmp_path: Path,
+) -> None:
+    client = build_client(tmp_path)
+
+    response = client.post("/demo/simulate", json={"count": 20})
+
+    assert response.status_code == 200
+    data = response.json()
+    summary = data["summary"]
+    assert summary["total"] == len(data["items"]) == 20
+    assert summary["fraud_patterns_total"] == 4
+    assert summary["fraud_patterns_caught"] == 4
+    assert summary["normal_flagged"] == 0
+    fraud = [item for item in data["items"] if item["truth"] != "normal"]
+    assert fraud and all(item["group"] > 0 for item in fraud)
+    takeover = next(item for item in fraud if item["truth"] == "account_takeover")
+    assert takeover["decision"] == "BLOCK"
+    assert {"R006", "R021", "R022"} <= set(takeover["rule_ids"])
+    testing = [item for item in fraud if item["truth"] == "card_testing"]
+    assert len(testing) == 6
+    assert "R020" in testing[-1]["rule_ids"]
+    assert client.post("/demo/simulate", json={"count": 500}).status_code == 422
+    assert client.post("/demo/simulate", json={"truth": "x"}).status_code == 422
+
+
+def test_simulator_can_run_repeatedly_without_flagging_normal_customers(
+    tmp_path: Path,
+) -> None:
+    client = build_client(tmp_path)
+
+    summaries = [
+        client.post("/demo/simulate", json={"count": 30}).json()["summary"]
+        for _ in range(3)
+    ]
+
+    assert all(summary["normal_flagged"] == 0 for summary in summaries)
+    assert all(summary["fraud_patterns_caught"] == 4 for summary in summaries)

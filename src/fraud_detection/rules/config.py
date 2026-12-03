@@ -70,11 +70,36 @@ class SuspiciousIpConfig(RuleConfig):
         return self
 
 
+class VelocityConfig(RuleConfig):
+    """Too many attempts by one customer inside the enricher's time window."""
+
+    rule_id: Literal["R020"]
+    max_attempts: int = Field(default=5, ge=2, strict=True)
+
+
+class AmountAnomalyConfig(RuleConfig):
+    """Amount far above the customer's own average approved payment."""
+
+    rule_id: Literal["R021"]
+    thresholds_minor: CurrencyThresholds = Field(min_length=1)
+    min_history_count: int = Field(default=3, ge=1, strict=True)
+    ratio_threshold: float = Field(default=5.0, gt=1, allow_inf_nan=False)
+
+
+class GeoMismatchConfig(RuleConfig):
+    """Payment IP country differs from the billing country."""
+
+    rule_id: Literal["R022"]
+
+
 type RuleConfiguration = Annotated[
     HighTransactionAmountConfig
     | NewDeviceHighValueConfig
     | HighRiskCountryConfig
-    | SuspiciousIpConfig,
+    | SuspiciousIpConfig
+    | VelocityConfig
+    | AmountAnomalyConfig
+    | GeoMismatchConfig,
     Field(discriminator="rule_id"),
 ]
 

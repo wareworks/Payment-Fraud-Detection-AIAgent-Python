@@ -70,11 +70,12 @@ and sends it directly into the pipeline, so no API key or authorization header
 is exposed in the page. The production-style API endpoint itself remains
 deterministic and does not invoke Ollama.
 
-The form accepts only a bounded USD amount, fixed synthetic customer
-references, mock payment methods, fixed demo regions, and two booleans. It
-rejects arbitrary customer text and extra fields. For example, with $7,500,
-the XZ test region, New device, and VPN/proxy selected, the request body has
-this shape (generated IDs and timestamp vary):
+The form accepts only a bounded amount, a fixed currency, fixed synthetic customer
+references, mock payment methods, a device choice, one of five documentation IP
+addresses and a billing country. It rejects arbitrary customer text and extra
+fields, including any attempt to claim a risk signal such as `new_device`. For
+example, with $7,500, a never-seen device and the IP `192.0.2.50`, the raw request
+body has this shape (generated IDs and timestamp vary):
 
 ```json
 {
@@ -93,33 +94,34 @@ this shape (generated IDs and timestamp vary):
       "merchant_id": null
     },
     "device": {
-      "device_id": "demo-device-000001",
+      "device_id": "unseen-device-000001",
       "fingerprint": null,
       "first_seen_at": null,
-      "is_new": true
+      "is_new": null
     },
     "ip": {
-      "ip_address": "198.51.100.10",
-      "country_code": "XZ",
-      "is_vpn": true,
-      "is_proxy": true,
+      "ip_address": "192.0.2.50",
+      "country_code": null,
+      "is_vpn": null,
+      "is_proxy": null,
       "metadata": {}
     },
     "location": {
-      "country_code": "XZ",
-      "region": "synthetic",
+      "country_code": "US",
+      "region": null,
       "latitude": null,
       "longitude": null
     },
-    "metadata": {}
+    "metadata": {"synthetic": true}
   }
 }
 ```
 
-The deterministic rules evaluate the request before the advisory starts. In
-this example, R002 matches at $5,000, R006 matches at $1,000 when a new device
-is supplied, R014 matches the configured XZ country, and R016 matches the
-VPN/proxy flags. The UI shows the deterministic decision and matched rule IDs
+The request carries no risk signals. Before the rules run, the agent fills them in
+itself (see [detection.md](detection.md)): the device is new, the IP resolves to the
+high-risk country XZ, the billing country differs, and the amount is about 96 times
+the customer's usual payment. In this example R002, R006, R014, R021 and R022 match.
+The UI shows the deterministic decision, the score breakdown and the matched rule IDs
 separately from the LLM recommendation.
 
 Expand **Inspect minimized Ollama input JSON** to see and copy the exact JSON
@@ -133,18 +135,18 @@ content supplied as the model's user message. The example above derives:
     "high_amount_signal": true,
     "location_signal": true,
     "new_device_signal": true,
-    "network_risk_signal": true,
+    "network_risk_signal": false,
     "risk_level": "CRITICAL",
     "risk_score": 100,
-    "triggered_rule_count": 4
+    "triggered_rule_count": 5
   }
 }
 ```
 
 `AdvisoryFeatures` is the complete model input schema. `high_amount_signal` is
-derived from R002/R006, `new_device_signal` from the form's generated device
-context, `network_risk_signal` from the VPN/proxy flags, and `location_signal`
-from the synthetic location context. The decision, recommendation, risk
+derived from R002, R006 and R021, `new_device_signal` from the device signal the agent
+derived, `network_risk_signal` from the derived VPN/proxy flags or rapid attempts
+(R020), and `location_signal` from R014 and R022. The decision, recommendation, risk
 score/level, and distinct matched-rule count are deterministic analysis
 outputs. The model receives no raw amount/currency, customer or tenant ID,
 transaction/correlation ID, payment reference, device ID, IP address, region

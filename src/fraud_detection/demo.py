@@ -2,6 +2,7 @@
 
 import logging
 import os
+import random
 import secrets
 import threading
 from collections import OrderedDict
@@ -18,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from fraud_detection.adapters.outbound.cases import InMemoryFraudCaseRepository
 from fraud_detection.adapters.outbound.gateways import MockPaymentGateway
+from fraud_detection.adapters.outbound.history import SqliteTransactionHistory
 from fraud_detection.adapters.outbound.llm import (
     OllamaSettings,
     OllamaTransactionAdvisor,
@@ -31,11 +33,8 @@ from fraud_detection.application import (
     AdvisoryResult,
     AdvisoryStatus,
     AnalysisContext,
-    AssessmentComponents,
     FraudCaseService,
-    RuleBasedTransactionAssessor,
     TransactionAdvisoryService,
-    TransactionAnalysisPipeline,
     disabled_advisory,
 )
 from fraud_detection.contracts.v1 import (
@@ -54,6 +53,11 @@ from fraud_detection.contracts.v1 import (
     TransactionContext,
     TransactionRequest,
 )
+from fraud_detection.defaults import (
+    DEFAULT_RULE_WEIGHTS,
+    RULE_CATALOG,
+    build_default_pipeline,
+)
 from fraud_detection.demo_storage import (
     DemoStorageError,
     DemoStore,
@@ -63,6 +67,19 @@ from fraud_detection.demo_storage import (
     StoredEvent,
     StoredPayment,
 )
+from fraud_detection.demo_traffic import (
+    DEMO_IP_INTELLIGENCE,
+    FORM_CUSTOMERS,
+    LABEL_TEXT,
+    DemoSourceIp,
+    RawPayment,
+    TrafficLabel,
+    generate_traffic,
+    laptop_id,
+    phone_id,
+    seed_customer,
+)
+from fraud_detection.detection import DerivedSignals, signals_from_context
 from fraud_detection.gateways import (
     GatewayOperation,
     GatewayOperationOutcome,
@@ -75,9 +92,7 @@ from fraud_detection.notifications import (
     NotificationDispatchResult,
     NotificationService,
 )
-from fraud_detection.policy import PolicyConfig, PolicyEngine
-from fraud_detection.rules import RuleSet, build_rule_engine
-from fraud_detection.scoring import RiskScoringConfig, WeightedRiskScorer
+from fraud_detection.policy import PolicyConfig
 
 _DEMO_TENANT = "local-demo"
 _DEMO_ACTOR = "local-demo-user"
@@ -113,23 +128,14 @@ class DemoCustomerReference(StrEnum):
     CUSTOMER_003 = "synthetic-customer-003"
 
 
-class DemoRegion(StrEnum):
-    WEST = "west"
-    NORTH = "north"
-    EAST = "east"
-    XZ_TEST = "xz_test"
-
-
-_REGION_LABELS = {
-    DemoRegion.WEST: "demo-region-west",
-    DemoRegion.NORTH: "demo-region-north",
-    DemoRegion.EAST: "demo-region-east",
-    DemoRegion.XZ_TEST: "demo-region-xz-test",
-}
+class DemoDevice(StrEnum):
+    LAPTOP = "laptop"
+    PHONE = "phone"
+    UNSEEN = "unseen"
 
 
 class DemoPaymentRequest(BaseModel):
-    """Bounded synthetic fields mapped to the versioned transaction contract."""
+    """Raw facts a host application would observe; no risk signals are accepted."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -139,12 +145,58 @@ class DemoPaymentRequest(BaseModel):
         max_digits=8,
         decimal_places=2,
     )
-    currency: Literal["USD"] = "USD"
+    currency: Literal["USD", "EUR", "GBP", "INR"] = "USD"
     customer_reference: DemoCustomerReference
     payment_method: DemoPaymentMethod
-    region: DemoRegion
-    new_device: bool = False
-    vpn_or_proxy: bool = False
+    device: DemoDevice = DemoDevice.LAPTOP
+    source_ip: DemoSourceIp = DemoSourceIp.HOME_US
+    billing_country: Literal["US", "GB", "DE"] = "US"
+
+
+class DemoScoreItem(BaseModel):
+    rule_id: str
+    name: str
+    points: int
+    reason: str
+
+
+class DemoSimulationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    count: int = Field(default=20, ge=8, le=40)
+
+
+class DemoSimulatedPayment(BaseModel):
+    transaction_id: str
+    customer_id: str
+    amount_minor: int
+    currency: str
+    device_id: str
+    source_ip: str
+    billing_country: str
+    truth: str
+    truth_text: str
+    group: int
+    decision: DecisionType
+    risk_score: int
+    rule_ids: tuple[str, ...]
+    payment_status: str
+    flagged: bool
+
+
+class DemoSimulationSummary(BaseModel):
+    total: int
+    normal_total: int
+    normal_flagged: int
+    fraud_patterns_total: int
+    fraud_patterns_caught: int
+    fraud_payments_total: int
+    fraud_payments_flagged: int
+
+
+class DemoSimulationResult(BaseModel):
+    items: tuple[DemoSimulatedPayment, ...]
+    summary: DemoSimulationSummary
 
 
 class DemoPaymentView(BaseModel):
@@ -208,6 +260,9 @@ class DemoRunResult(BaseModel):
     events: tuple[DemoEventView, ...]
     email_outbox: DemoEmailOutboxView
     persistence: DemoPersistenceView
+    score_breakdown: tuple[DemoScoreItem, ...] = ()
+    derived_signals: DerivedSignals | None = None
+    source_ip: str | None = None
 
 
 class DemoAdvisoryJobStatus(StrEnum):
@@ -333,7 +388,16 @@ class _DemoService:
         advisory_service: TransactionAdvisoryService | None = None,
         automatic_advisory: bool = False,
     ) -> None:
-        self.pipeline = _build_pipeline()
+        self.history = SqliteTransactionHistory(
+            data_directory / "history.sqlite3"
+        )
+        self.pipeline = build_default_pipeline(
+            history=self.history,
+            ip_intelligence=DEMO_IP_INTELLIGENCE,
+            tenant_id=_DEMO_TENANT,
+        )
+        for customer in FORM_CUSTOMERS:
+            seed_customer(self.history, _DEMO_TENANT, customer)
         self.advisory_service = advisory_service
         self.automatic_advisory = automatic_advisory
         self._advisory_gate = threading.Lock()
@@ -360,14 +424,11 @@ class _DemoService:
 
     def run(self, scenario: DemoScenario) -> DemoRunResult:
         sequence = self.store.next_sequence()
-        amount_minor, region, context = _scenario_values(scenario, sequence)
         result, _, _, _ = self._run_transaction(
             sequence=sequence,
-            amount_minor=amount_minor,
-            customer_id=f"demo-customer-{sequence:06d}",
-            region=region,
-            context=context,
+            payment=_scenario_payment(scenario),
             scenario=scenario,
+            source=scenario.value,
         )
         return result
 
@@ -376,40 +437,86 @@ class _DemoService:
         payment_request: DemoPaymentRequest,
     ) -> tuple[DemoRunResult, FraudDecision, TransactionContext, TransactionRequest]:
         sequence = self.store.next_sequence()
-        context = _payment_form_context(payment_request, sequence)
+        customer = payment_request.customer_reference.value
+        device_id = {
+            DemoDevice.LAPTOP: laptop_id(customer),
+            DemoDevice.PHONE: phone_id(customer),
+            DemoDevice.UNSEEN: f"unseen-device-{sequence:06d}",
+        }[payment_request.device]
         return self._run_transaction(
             sequence=sequence,
-            amount_minor=int(payment_request.amount * 100),
-            customer_id=payment_request.customer_reference,
-            region=_REGION_LABELS[payment_request.region],
-            context=context,
+            payment=RawPayment(
+                customer_id=customer,
+                amount_minor=int(payment_request.amount * 100),
+                currency=payment_request.currency,
+                payment_method=payment_request.payment_method.value,
+                device_id=device_id,
+                source_ip=payment_request.source_ip.value,
+                billing_country=payment_request.billing_country,
+            ),
             scenario=None,
+            source="synthetic_payment_form",
+        )
+
+    def simulate(self, count: int) -> DemoSimulationResult:
+        """Feed production-like traffic through the same pipeline, unlabeled."""
+        payments = generate_traffic(random.Random(), count)
+        items: list[DemoSimulatedPayment] = []
+        for payment in payments:
+            seed_customer(self.history, _DEMO_TENANT, payment.customer_id)
+            sequence = self.store.next_sequence()
+            result, decision, _, _ = self._run_transaction(
+                sequence=sequence,
+                payment=payment,
+                scenario=None,
+                source="traffic_simulator",
+            )
+            items.append(
+                DemoSimulatedPayment(
+                    transaction_id=decision.transaction_id,
+                    customer_id=payment.customer_id,
+                    amount_minor=payment.amount_minor,
+                    currency=payment.currency,
+                    device_id=payment.device_id,
+                    source_ip=payment.source_ip,
+                    billing_country=payment.billing_country,
+                    truth=payment.label.value,
+                    truth_text=LABEL_TEXT[payment.label],
+                    group=payment.group,
+                    decision=decision.decision,
+                    risk_score=decision.risk_assessment.risk_score,
+                    rule_ids=tuple(decision.risk_assessment.triggered_rule_ids),
+                    payment_status=result.payment.payment_status,
+                    flagged=decision.decision is not DecisionType.ALLOW,
+                )
+            )
+        return DemoSimulationResult(
+            items=tuple(items), summary=_simulation_summary(items)
         )
 
     def _run_transaction(
         self,
         *,
         sequence: int,
-        amount_minor: int,
-        customer_id: str,
-        region: str,
-        context: TransactionContext,
+        payment: RawPayment,
         scenario: DemoScenario | None,
+        source: str,
     ) -> tuple[DemoRunResult, FraudDecision, TransactionContext, TransactionRequest]:
         transaction_id = f"demo-txn-{sequence:06d}"
         payment_id = f"demo-payment-{sequence:06d}"
-        currency = "USD"
+        amount_minor = payment.amount_minor
+        currency = payment.currency
         transaction_request = TransactionRequest(
             tenant_id=_DEMO_TENANT,
             transaction_id=transaction_id,
-            customer_id=customer_id,
+            customer_id=payment.customer_id,
             amount_minor=amount_minor,
             currency=currency,
             timestamp=datetime.now(UTC),
-            context=context,
+            context=_raw_context(payment, payment_id),
         )
         correlation_id = f"demo-correlation-{sequence:06d}"
-        decision = self.pipeline.analyze(
+        outcome = self.pipeline.analyze_detailed(
             transaction_request,
             analysis_context=AnalysisContext(
                 tenant_id=_DEMO_TENANT,
@@ -417,6 +524,14 @@ class _DemoService:
                 correlation_id=correlation_id,
                 request_id=transaction_id,
             ),
+        )
+        decision = outcome.decision
+        context = outcome.request.context
+        signals = signals_from_context(context)
+        region = (
+            f"ip-{signals.ip_country}"
+            if signals is not None and signals.ip_country
+            else "ip-unknown"
         )
         gateway_operations = self._simulate_gateway(
             transaction_id=transaction_id,
@@ -461,11 +576,7 @@ class _DemoService:
                     decision=decision.decision,
                     evidence=[
                         {
-                            "source": (
-                                scenario.value
-                                if scenario is not None
-                                else "synthetic_payment_form"
-                            ),
+                            "source": source,
                             "triggered_rule_ids": (
                                 decision.risk_assessment.triggered_rule_ids
                             ),
@@ -495,11 +606,7 @@ class _DemoService:
                     created_at=datetime.now(UTC),
                     correlation_id=correlation_id,
                     metadata={
-                        "source": (
-                            scenario.value
-                            if scenario is not None
-                            else "synthetic_payment_form"
-                        ),
+                        "source": source,
                         "triggered_rule_ids": (
                             decision.risk_assessment.triggered_rule_ids
                         ),
@@ -525,6 +632,9 @@ class _DemoService:
                 projection,
                 self.store.database_path,
             ),
+            score_breakdown=_score_breakdown(decision),
+            derived_signals=signals,
+            source_ip=payment.source_ip,
         )
         return result, decision, context, transaction_request
 
@@ -704,17 +814,17 @@ class _DemoService:
         )
 
     def run_advisory(self, scenario: DemoScenario) -> DemoAdvisoryResult:
-        amount_minor, _, context = _scenario_values(scenario, 0)
-        transaction_id = f"demo-advisory-{scenario.value}"
-        decision = self.pipeline.analyze(
+        payment = _scenario_payment(scenario)
+        transaction_id = f"demo-advisory-{scenario.value}-{secrets.token_hex(4)}"
+        outcome = self.pipeline.analyze_detailed(
             TransactionRequest(
                 tenant_id=_DEMO_TENANT,
                 transaction_id=transaction_id,
-                customer_id="demo-advisory-customer",
-                amount_minor=amount_minor,
-                currency="USD",
+                customer_id=payment.customer_id,
+                amount_minor=payment.amount_minor,
+                currency=payment.currency,
                 timestamp=datetime.now(UTC),
-                context=context,
+                context=_raw_context(payment, f"advisory-{scenario.value}"),
             ),
             analysis_context=AnalysisContext(
                 tenant_id=_DEMO_TENANT,
@@ -723,6 +833,8 @@ class _DemoService:
                 request_id=transaction_id,
             ),
         )
+        decision = outcome.decision
+        context = outcome.request.context
         advisory = (
             self.advisory_service.advise(decision, context)
             if self.advisory_service is not None
@@ -744,6 +856,7 @@ class _DemoService:
 
     def close(self) -> None:
         self.store.close()
+        self.history.close()
 
     def _simulate_gateway(
         self,
@@ -964,6 +1077,30 @@ _DEMO_HTML = """<!doctype html>
         animation: spin .8s linear infinite; vertical-align: -2px;
       }
       @keyframes spin { to { transform: rotate(360deg); } }
+      .preset-row {
+        display: flex; flex-wrap: wrap; align-items: center; gap: .45rem;
+        margin: 0 0 1rem;
+      }
+      .preset-row .hint { margin-right: .2rem; }
+      .how { margin: 0 0 1.25rem; }
+      .how h3 { margin: .9rem 0 .3rem; font-size: .88rem; }
+      .how ol { margin: .3rem 0; padding-left: 1.2rem; color: #344158;
+        font-size: .84rem; }
+      .monitor { margin-top: 1.25rem; }
+      .sim-controls { display: flex; flex-wrap: wrap; align-items: center;
+        gap: .6rem; margin: .8rem 0; }
+      .sim-controls select { width: auto; min-width: 90px; }
+      .sim-controls .primary { width: auto; min-width: 190px; }
+      .table-wrap { overflow-x: auto; }
+      .sim-table td, .sim-table th { white-space: nowrap; }
+      .sim-table tr.flag td { background: #fff6e0; }
+      .sim-table tr.block td { background: #fde8e8; }
+      .tag { display: inline-block; border-radius: 999px; padding: .1rem .5rem;
+        font-size: .7rem; font-weight: 750; background: #edf0f5; color: #42516a; }
+      .tag-ALLOW { background: #e4f6ed; color: #176b48; }
+      .tag-REVIEW, .tag-HOLD { background: #fff0c2; color: #805500; }
+      .tag-BLOCK { background: #fbdada; color: #8a1c1c; }
+      .num { text-align: right; font-variant-numeric: tabular-nums; }
       .footnote { margin-top: 1.4rem; color: #68758a; font-size: .78rem; }
       @media (max-width: 760px) {
         .shell { padding: 1.3rem .9rem 2.5rem; }
@@ -986,10 +1123,12 @@ _DEMO_HTML = """<!doctype html>
     <div class="shell">
       <header class="masthead">
         <div>
-          <div class="eyebrow">Payment risk workbench · local demo</div>
-          <h1>Test a synthetic payment</h1>
-          <p>Enter safe, simulated transaction details to see deterministic
-            fraud checks, a mock payment outcome, and a background LLM advisory.</p>
+          <div class="eyebrow">Fraud detection agent · local demo</div>
+          <h1>Watch the agent spot fraud on its own</h1>
+          <p>Send a payment the way a shop would: amount, customer, device and IP
+            address. The agent works out the risk signals itself from the
+            customer's history and the network it sees, scores the payment, and
+            explains why.</p>
         </div>
         <span class="local-tag">LOCAL · MOCK ONLY</span>
       </header>
@@ -997,95 +1136,107 @@ _DEMO_HTML = """<!doctype html>
         This form has no card number, CVV, bank credential, live token, or real payment
         integration. The LLM only advises; deterministic policy controls the
         mock outcome.</p>
+      <details class="card how" open>
+        <summary>How the agent detects fraud</summary>
+        <h3>1. It receives only raw facts</h3>
+        <p>Customer, amount, currency, device id, IP address and billing country.
+          No risk flags are sent, and any flag a caller does send is ignored.</p>
+        <h3>2. It works out the signals</h3>
+        <ol>
+          <li>Looks the IP up: country, VPN, proxy.</li>
+          <li>Compares the device with devices the customer used in approved
+            payments.</li>
+          <li>Counts the customer's recent attempts.</li>
+          <li>Compares the amount with the customer's own average.</li>
+        </ol>
+        <h3>3. Rules add points, policy decides</h3>
+        <!--RULES_TABLE-->
+        <p class="payload-note">Only approved payments build trust. A blocked or held
+          payment never makes its device or amount look normal later. The local LLM
+          adds a separate opinion and cannot change the outcome.</p>
+      </details>
       <main class="layout">
         <section class="card" aria-labelledby="form-title">
-          <h2 id="form-title">Synthetic payment details</h2>
+          <h2 id="form-title">Payment details</h2>
+          <div class="preset-row" role="group" aria-label="Example payments">
+            <span class="hint">Try an example:</span>
+            <button class="secondary" type="button" data-preset="normal">
+              Normal purchase</button>
+            <button class="secondary" type="button" data-preset="large">
+              Unusually large</button>
+            <button class="secondary" type="button" data-preset="takeover">
+              Account takeover</button>
+            <button class="secondary" type="button" data-preset="foreign">
+              High-risk country</button>
+            <button class="secondary" type="button" data-preset="proxy">
+              Proxy IP</button>
+          </div>
           <form id="payment-form">
             <div class="form-grid">
               <div class="field">
                 <label for="amount">Amount</label>
                 <input id="amount" name="amount" type="number" min="0.01" max="100000"
-                  step="0.01" value="125.00" required>
-                <span class="hint">USD · test rule thresholds are configured
-                  in USD.</span>
+                  step="0.01" value="85.00" required>
+                <span class="hint">Compared with this customer's own history.</span>
               </div>
               <div class="field">
                 <label for="currency">Currency</label>
                 <select id="currency" name="currency">
-                  <option value="USD">USD — US dollar</option>
+                  <option value="USD">USD</option>
+                  <option value="EUR">EUR</option>
+                  <option value="GBP">GBP</option>
+                  <option value="INR">INR</option>
                 </select>
-                <span class="hint">Only supported demo currency.</span>
+                <span class="hint">History averages are kept per currency.</span>
               </div>
               <div class="field field-wide">
-                <label for="customer-reference">Synthetic customer reference</label>
+                <label for="customer-reference">Customer</label>
                 <select id="customer-reference" name="customer_reference">
                   <option value="demo-customer-001">Demo customer 001</option>
                   <option value="demo-customer-002">Demo customer 002</option>
                   <option value="synthetic-customer-003">Synthetic customer 003</option>
                 </select>
-                <span class="hint">Fixed synthetic choices only; arbitrary text is
-                  not accepted.</span>
+                <span class="hint">Each starts with six approved past payments
+                  (about USD 77 on average) on a usual laptop and phone.</span>
               </div>
               <div class="field">
-                <label for="payment-method">Mock payment method</label>
+                <label for="payment-method">Payment method</label>
                 <select id="payment-method" name="payment_method">
                   <option value="mock_card">Simulated card</option>
                   <option value="mock_bank_transfer">Simulated bank transfer</option>
                 </select>
               </div>
               <div class="field">
-                <label for="region">Synthetic region</label>
-                <select id="region" name="region">
-                  <option value="west">Demo region · West</option>
-                  <option value="north">Demo region · North</option>
-                  <option value="east">Demo region · East</option>
-                  <option value="xz_test">Test region · XZ risk signal</option>
+                <label for="billing-country">Billing country</label>
+                <select id="billing-country" name="billing_country">
+                  <option value="US">US</option>
+                  <option value="GB">GB</option>
+                  <option value="DE">DE</option>
                 </select>
               </div>
-            </div>
-            <div class="checks">
-              <div class="check">
-                <input id="new-device" name="new_device" type="checkbox">
-                <label for="new-device">New device signal
-                  <span>Adds a generated demo device indicator.</span>
-                </label>
+              <div class="field field-wide">
+                <label for="device">Device used</label>
+                <select id="device" name="device">
+                  <option value="laptop">Customer's usual laptop</option>
+                  <option value="phone">Customer's usual phone</option>
+                  <option value="unseen">A device never seen before</option>
+                </select>
+                <span class="hint">Sent as a device id. The agent decides whether it
+                  is new.</span>
               </div>
-              <div class="check">
-                <input id="vpn-proxy" name="vpn_or_proxy" type="checkbox">
-                <label for="vpn-proxy">VPN / proxy signal
-                  <span>Uses a reserved documentation IP, never your network
-                    address.</span>
-                </label>
+              <div class="field field-wide">
+                <label for="source-ip">Source IP address</label>
+                <select id="source-ip" name="source_ip">
+                  <option value="198.51.100.20">198.51.100.20</option>
+                  <option value="203.0.113.9">203.0.113.9</option>
+                  <option value="192.0.2.50">192.0.2.50</option>
+                  <option value="192.0.2.140">192.0.2.140</option>
+                  <option value="192.0.2.200">192.0.2.200</option>
+                </select>
+                <span class="hint">Reserved documentation addresses. The agent looks
+                  up the country and any VPN or proxy itself.</span>
               </div>
             </div>
-            <details>
-              <summary>What signals does this form provide?</summary>
-              <p class="payload-note">The deterministic rules evaluate the fields
-                below. The local model receives only the derived booleans and
-                deterministic summary shown with the result, not raw identities,
-                amount, IP address, or payment references.</p>
-              <table class="signal-table">
-                <thead><tr><th>Form field</th><th>Meaning and deterministic rule</th>
-                  <th>Model input</th></tr></thead>
-                <tbody>
-                  <tr><td>Amount + USD</td><td>R002 at $5,000; R006 at $1,000
-                    when New device is checked.</td><td>Only
-                    <code>high_amount_signal</code> (derived from R002/R006).</td></tr>
-                  <tr><td>New device</td><td>Creates a synthetic device marker;
-                    combines with amount for R006.</td><td>
-                    <code>new_device_signal</code>.</td></tr>
-                  <tr><td>Test region · XZ</td><td>Sets synthetic country XZ;
-                    triggers configured rule R014.</td><td>
-                    <code>location_signal</code>.</td></tr>
-                  <tr><td>VPN / proxy</td><td>Sets a synthetic network flag and
-                    reserved documentation IP; triggers R016.</td><td>
-                    <code>network_risk_signal</code>.</td></tr>
-                  <tr><td>Customer reference / payment method</td>
-                    <td>Fixed synthetic customer and mock payment values.</td>
-                    <td>Not sent to the model.</td></tr>
-                </tbody>
-              </table>
-            </details>
             <button id="submit-button" class="primary" type="submit">
               Analyze &amp; simulate payment
             </button>
@@ -1117,12 +1268,24 @@ _DEMO_HTML = """<!doctype html>
                 <span id="payment-status" class="metric-value"></span></div>
               <div class="metric"><span class="metric-label">Amount</span>
                 <span id="payment-amount" class="metric-value"></span></div>
-              <div class="metric"><span class="metric-label">Synthetic region</span>
+              <div class="metric"><span class="metric-label">Source network</span>
                 <span id="payment-region" class="metric-value"></span></div>
             </div>
             <section class="section">
-              <h3>Why this decision?</h3>
-              <ul id="reasons" class="reason-list"></ul>
+              <h3>Why this decision? Score breakdown</h3>
+              <table class="signal-table">
+                <thead><tr><th>Rule</th><th>What the agent found</th>
+                  <th class="num">Points</th></tr></thead>
+                <tbody id="breakdown"></tbody>
+                <tfoot><tr><td colspan="2"><strong>Total (capped at 100)</strong></td>
+                  <td id="breakdown-total" class="num"></td></tr></tfoot>
+              </table>
+              <p id="band-note" class="payload-note"></p>
+              <ul id="reasons" class="reason-list" hidden></ul>
+            </section>
+            <section class="section">
+              <h3>What the agent worked out by itself</h3>
+              <ul id="observed" class="reason-list"></ul>
             </section>
             <section class="panel" aria-labelledby="advisory-title">
               <div class="panel-head">
@@ -1193,7 +1356,43 @@ _DEMO_HTML = """<!doctype html>
           </div>
         </section>
       </main>
-      <p class="footnote">All references, regions, device/network signals, and payment
+      <section class="card monitor" aria-labelledby="monitor-title">
+        <h2 id="monitor-title">Production traffic simulator</h2>
+        <p>Sends a mix of normal customer payments and hidden fraud patterns (card
+          testing, account takeover, unusually large purchase, payment from a
+          high-risk country) through the same pipeline. Each payment carries only raw
+          facts: no risk signals and no labels. The Hidden truth column is known to
+          the simulator only and is used to score the agent afterwards.</p>
+        <div class="sim-controls">
+          <label for="sim-count">Payments</label>
+          <select id="sim-count">
+            <option value="12">12</option>
+            <option value="20" selected>20</option>
+            <option value="30">30</option>
+            <option value="40">40</option>
+          </select>
+          <button id="sim-button" class="primary" type="button">
+            Run simulation</button>
+        </div>
+        <p id="sim-status" class="form-status" role="status" aria-live="polite"></p>
+        <div id="sim-summary" class="metrics" hidden>
+          <div class="metric"><span class="metric-label">Fraud patterns caught</span>
+            <span id="sim-patterns" class="metric-value"></span></div>
+          <div class="metric"><span class="metric-label">Fraud payments flagged</span>
+            <span id="sim-fraud" class="metric-value"></span></div>
+          <div class="metric"><span class="metric-label">Normal wrongly flagged</span>
+            <span id="sim-normal" class="metric-value"></span></div>
+        </div>
+        <div class="table-wrap">
+          <table id="sim-table" class="signal-table sim-table" hidden>
+            <thead><tr><th>Customer</th><th class="num">Amount</th><th>Device</th>
+              <th>IP</th><th>Hidden truth</th><th>Agent decision</th>
+              <th class="num">Score</th><th>Rules</th></tr></thead>
+            <tbody id="sim-body"></tbody>
+          </table>
+        </div>
+      </section>
+      <p class="footnote">All customers, devices, IP addresses and payment
         operations are synthetic. Email is queued locally and never sent. The LLM gets
         minimized risk features only and cannot approve, capture, or block a
         payment.</p>
@@ -1204,6 +1403,20 @@ _DEMO_HTML = """<!doctype html>
       const submitButton = byId("submit-button");
       const retryButton = byId("retry-projection");
       let activeResult = null;
+      const presets = {
+        normal: {amount: "85.00", device: "laptop", source_ip: "198.51.100.20",
+          billing_country: "US"},
+        large: {amount: "7500.00", device: "laptop", source_ip: "198.51.100.20",
+          billing_country: "US"},
+        takeover: {amount: "1800.00", device: "unseen", source_ip: "203.0.113.9",
+          billing_country: "US"},
+        foreign: {amount: "120.00", device: "laptop", source_ip: "192.0.2.50",
+          billing_country: "US"},
+        proxy: {amount: "95.00", device: "laptop", source_ip: "192.0.2.200",
+          billing_country: "US"}
+      };
+      const fieldIds = {amount: "amount", device: "device", source_ip: "source-ip",
+        billing_country: "billing-country"};
 
       function addTextItem(list, text) {
         const item = document.createElement("li");
@@ -1263,9 +1476,13 @@ _DEMO_HTML = """<!doctype html>
           spinner.setAttribute("aria-hidden", "true");
           message.append(spinner);
           message.append(document.createTextNode(
-            "The local model is checking minimized risk signals. First load may take " +
-            "up to two minutes. No payment action is waiting on this advice."
+            "The local model is checking minimized risk signals. About 20 seconds " +
+            "when warm, up to two minutes on first load. No payment action is " +
+            "waiting on this advice. "
           ));
+          const elapsed = document.createElement("strong");
+          elapsed.id = "advisory-elapsed";
+          message.append(elapsed);
           model.textContent = "";
           return;
         }
@@ -1307,9 +1524,15 @@ _DEMO_HTML = """<!doctype html>
       }
 
       async function pollAdvisory(jobId) {
-        const stopAt = Date.now() + 210000;
+        const startedAt = Date.now();
+        const stopAt = startedAt + 210000;
         while (Date.now() < stopAt) {
           await new Promise((resolve) => window.setTimeout(resolve, 1200));
+          const elapsedNode = byId("advisory-elapsed");
+          if (elapsedNode) {
+            elapsedNode.textContent =
+              Math.round((Date.now() - startedAt) / 1000) + " s elapsed";
+          }
           try {
             const response = await fetch(
               "/demo/advisory-jobs/" + encodeURIComponent(jobId)
@@ -1348,6 +1571,90 @@ _DEMO_HTML = """<!doctype html>
         return value;
       }
 
+      function describeNetwork(result) {
+        const signals = result.derived_signals;
+        if (!signals || !signals.ip_country) return "Unknown network";
+        let text = signals.ip_country;
+        if (signals.ip_is_vpn) text += " · VPN";
+        if (signals.ip_is_proxy) text += " · proxy";
+        return text;
+      }
+
+      function appendCell(row, text, className) {
+        const cell = document.createElement("td");
+        cell.textContent = text;
+        if (className) cell.className = className;
+        row.appendChild(cell);
+        return cell;
+      }
+
+      function renderBreakdown(result, assessment) {
+        const body = byId("breakdown");
+        body.replaceChildren();
+        const items = result.score_breakdown || [];
+        if (!items.length) {
+          const row = document.createElement("tr");
+          const cell = appendCell(
+            row, "No rule matched, so nothing was added to the score."
+          );
+          cell.colSpan = 3;
+          body.appendChild(row);
+        }
+        items.forEach((item) => {
+          const row = document.createElement("tr");
+          appendCell(row, item.rule_id + " · " + item.name);
+          appendCell(row, item.reason);
+          appendCell(row, "+" + item.points, "num");
+          body.appendChild(row);
+        });
+        byId("breakdown-total").textContent = String(assessment.risk_score);
+        byId("band-note").textContent = "Total " + assessment.risk_score +
+          " falls in the " + result.decision.decision +
+          " band (see the score bands in How the agent detects fraud).";
+      }
+
+      function renderObserved(result) {
+        const list = byId("observed");
+        list.replaceChildren();
+        const s = result.derived_signals;
+        if (!s) {
+          addTextItem(list, "No derived signals were recorded.");
+          return;
+        }
+        const money = (minor) => new Intl.NumberFormat("en-US", {
+          style: "currency", currency: result.payment.currency
+        }).format(minor / 100);
+        if (s.device_id_present) {
+          addTextItem(list, s.device_is_new ?
+            "Device: never used in an approved payment by this customer (new)." :
+            "Device: matches one this customer used in an approved payment.");
+        }
+        if (s.ip_lookup_performed) {
+          let ip = "IP " + (result.source_ip || "") + " resolves to " + s.ip_country;
+          if (s.ip_is_vpn) ip += " and is a VPN";
+          if (s.ip_is_proxy) ip += " and is a proxy";
+          addTextItem(list, ip + ".");
+        } else {
+          addTextItem(list, "IP address is not in the IP intelligence data.");
+        }
+        if (s.billing_country) {
+          addTextItem(list, "Billing country is " + s.billing_country +
+            (s.ip_country && s.ip_country !== s.billing_country ?
+              ", which differs from the IP country." : "."));
+        }
+        addTextItem(list, "Attempts by this customer in the last " +
+          s.window_minutes + " minutes: " + s.attempts_in_window + ".");
+        if (s.average_amount_minor !== null && s.amount_ratio !== null) {
+          addTextItem(list, "Customer's usual payment is " +
+            money(s.average_amount_minor) + " (average of " +
+            s.approved_history_count + " approved). This payment is " +
+            s.amount_ratio + "x that.");
+        } else {
+          addTextItem(list, "No approved history in " + result.payment.currency +
+            " yet, so the amount cannot be compared.");
+        }
+      }
+
       function renderPayment(submission) {
         const result = submission.result;
         const assessment = result.decision.risk_assessment;
@@ -1369,9 +1676,9 @@ _DEMO_HTML = """<!doctype html>
         byId("payment-amount").textContent = new Intl.NumberFormat("en-US", {
           style: "currency", currency: result.payment.currency
         }).format(result.payment.amount_minor / 100);
-        byId("payment-region").textContent = result.payment.region.replace(
-          "demo-region-", "Demo · "
-        );
+        byId("payment-region").textContent = describeNetwork(result);
+        renderBreakdown(result, assessment);
+        renderObserved(result);
         renderList(
           "reasons",
           assessment.reasons,
@@ -1449,9 +1756,9 @@ _DEMO_HTML = """<!doctype html>
           currency: formData.get("currency"),
           customer_reference: formData.get("customer_reference"),
           payment_method: formData.get("payment_method"),
-          region: formData.get("region"),
-          new_device: byId("new-device").checked,
-          vpn_or_proxy: byId("vpn-proxy").checked
+          device: formData.get("device"),
+          source_ip: formData.get("source_ip"),
+          billing_country: formData.get("billing_country")
         };
         try {
           const response = await fetch("/demo/payment", {
@@ -1471,6 +1778,74 @@ _DEMO_HTML = """<!doctype html>
             "and local service.";
         } finally {
           submitButton.disabled = false;
+        }
+      });
+
+      document.querySelectorAll("[data-preset]").forEach((button) => {
+        button.addEventListener("click", () => {
+          const preset = presets[button.dataset.preset];
+          Object.keys(preset).forEach((key) => {
+            byId(fieldIds[key]).value = preset[key];
+          });
+          form.requestSubmit();
+        });
+      });
+
+      const simButton = byId("sim-button");
+      function renderSimulation(data) {
+        const summary = data.summary;
+        byId("sim-patterns").textContent =
+          summary.fraud_patterns_caught + " of " + summary.fraud_patterns_total;
+        byId("sim-fraud").textContent =
+          summary.fraud_payments_flagged + " of " + summary.fraud_payments_total;
+        byId("sim-normal").textContent =
+          summary.normal_flagged + " of " + summary.normal_total;
+        byId("sim-summary").hidden = false;
+        const body = byId("sim-body");
+        body.replaceChildren();
+        data.items.forEach((item) => {
+          const row = document.createElement("tr");
+          if (item.decision === "BLOCK") row.className = "block";
+          else if (item.flagged) row.className = "flag";
+          appendCell(row, item.customer_id);
+          appendCell(row, new Intl.NumberFormat("en-US", {
+            style: "currency", currency: item.currency
+          }).format(item.amount_minor / 100), "num");
+          appendCell(row, item.device_id);
+          appendCell(row, item.source_ip);
+          appendCell(row, item.truth_text);
+          const decisionCell = document.createElement("td");
+          const tag = document.createElement("span");
+          tag.className = "tag tag-" + item.decision;
+          tag.textContent = item.decision;
+          decisionCell.appendChild(tag);
+          row.appendChild(decisionCell);
+          appendCell(row, String(item.risk_score), "num");
+          appendCell(row, item.rule_ids.join(", ") || "none");
+          body.appendChild(row);
+        });
+        byId("sim-table").hidden = false;
+      }
+
+      simButton.addEventListener("click", async () => {
+        simButton.disabled = true;
+        byId("sim-status").textContent =
+          "Sending payments through the agent. The local LLM is not used here.";
+        try {
+          const response = await fetch("/demo/simulate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({count: Number(byId("sim-count").value)})
+          });
+          if (!response.ok) throw new Error("simulation failed");
+          renderSimulation(await response.json());
+          byId("sim-status").textContent =
+            "Done. Rows shaded yellow were held for review; red were blocked.";
+        } catch (error) {
+          byId("sim-status").textContent =
+            "The simulation could not be completed. Check the local service.";
+        } finally {
+          simButton.disabled = false;
         }
       });
 
@@ -1543,7 +1918,7 @@ def create_demo_app(
         dependencies=[Depends(_require_demo_service)],
     )
     def demo_page() -> str:
-        return _DEMO_HTML
+        return _DEMO_HTML.replace("<!--RULES_TABLE-->", _rules_table_html())
 
     @app.post(
         "/demo/run",
@@ -1613,6 +1988,23 @@ def create_demo_app(
         return service.run_advisory(scenario_request.scenario)
 
     @app.post(
+        "/demo/simulate",
+        response_model=DemoSimulationResult,
+        include_in_schema=False,
+    )
+    def simulate_traffic(
+        simulation_request: DemoSimulationRequest,
+        service: Annotated[_DemoService, Depends(_require_demo_service)],
+    ) -> DemoSimulationResult:
+        try:
+            return service.simulate(simulation_request.count)
+        except DemoStorageError as error:
+            raise HTTPException(
+                status_code=503,
+                detail=f"demo persistence failed: {error.code}",
+            ) from error
+
+    @app.post(
         "/demo/retry-projection",
         response_model=DemoPersistenceView,
         include_in_schema=False,
@@ -1650,137 +2042,108 @@ def _require_demo_service(request: Request) -> _DemoService:
     return service
 
 
-def _build_pipeline() -> TransactionAnalysisPipeline:
-    rules = RuleSet.model_validate(
-        {
-            "rules": [
-                {"rule_id": "R002", "thresholds_minor": {"USD": 500_000}},
-                {"rule_id": "R006", "thresholds_minor": {"USD": 100_000}},
-                {"rule_id": "R014", "country_codes": ["XZ"]},
-                {"rule_id": "R016"},
-            ]
-        }
-    )
-    scorer = WeightedRiskScorer(
-        RiskScoringConfig(
-            rule_weights={
-                "R002": 40,
-                "R006": 40,
-                "R014": 40,
-                "R016": 40,
-            }
-        )
-    )
-    components = AssessmentComponents(
-        rule_engine=build_rule_engine(rules),
-        risk_scorer=scorer,
-        policy=PolicyEngine(PolicyConfig()),
-    )
-    return TransactionAnalysisPipeline(
-        RuleBasedTransactionAssessor(
-            components.rule_engine,
-            components.risk_scorer,
-            components.policy,
-            tenant_components={_DEMO_TENANT: components},
-        )
-    )
-
-
-def _scenario_values(
-    scenario: DemoScenario,
-    sequence: int,
-) -> tuple[int, str, TransactionContext]:
-    amount_minor = (
-        750_000
-        if scenario in {
-            DemoScenario.HIGH_AMOUNT,
-            DemoScenario.NEW_DEVICE_HIGH_VALUE,
-            DemoScenario.COMBINED_SIGNALS,
-        }
-        else 12_500
-    )
-    is_new_device = scenario in {
-        DemoScenario.NEW_DEVICE_HIGH_VALUE,
-        DemoScenario.COMBINED_SIGNALS,
-    }
-    has_location_signal = scenario in {
-        DemoScenario.LOCATION_SIGNAL,
-        DemoScenario.COMBINED_SIGNALS,
-    }
-    has_proxy_signal = scenario in {
-        DemoScenario.PROXY_SIGNAL,
-        DemoScenario.COMBINED_SIGNALS,
-    }
-    regions = {
-        DemoScenario.BASELINE: "demo-region-west",
-        DemoScenario.HIGH_AMOUNT: "demo-region-north",
-        DemoScenario.NEW_DEVICE_HIGH_VALUE: "demo-region-west",
-        DemoScenario.LOCATION_SIGNAL: "demo-region-xz-test",
-        DemoScenario.PROXY_SIGNAL: "demo-region-east",
-        DemoScenario.COMBINED_SIGNALS: "demo-region-xz-test",
-    }
-    return amount_minor, regions[scenario], TransactionContext(
-        payment=PaymentContext(
-            payment_method="mock",
-            gateway="mock",
-            payment_id=f"demo-payment-{sequence:06d}",
-        ),
-        device=(
-            {"device_id": f"demo-device-{sequence:06d}", "is_new": True}
-            if is_new_device
-            else None
-        ),
-        ip=(
-            IpContext(
-                ip_address="198.51.100.10",
-                country_code="XZ" if has_location_signal else None,
-                is_vpn=has_proxy_signal,
-                is_proxy=has_proxy_signal,
-            )
-            if has_proxy_signal or has_location_signal
-            else None
-        ),
-        location=LocationContext(country_code="XZ") if has_location_signal else None,
-        metadata={"synthetic": True, "scenario": scenario.value},
-    )
-
-
-def _payment_form_context(
-    payment_request: DemoPaymentRequest,
-    sequence: int,
-) -> TransactionContext:
-    has_location_signal = payment_request.region is DemoRegion.XZ_TEST
-    country_code = "XZ" if has_location_signal else None
+def _raw_context(payment: RawPayment, payment_id: str) -> TransactionContext:
+    """Raw observations only. The agent derives every risk signal itself."""
     return TransactionContext(
         payment=PaymentContext(
-            payment_method=payment_request.payment_method.value,
+            payment_method=payment.payment_method,
             gateway="mock",
-            payment_id=f"demo-payment-{sequence:06d}",
+            payment_id=payment_id,
         ),
-        device=(
-            DeviceContext(
-                device_id=f"demo-device-{sequence:06d}",
-                is_new=True,
-            )
-            if payment_request.new_device
-            else None
+        device=DeviceContext(device_id=payment.device_id),
+        ip=IpContext(ip_address=payment.source_ip),
+        location=LocationContext(country_code=payment.billing_country),
+        metadata={"synthetic": True},
+    )
+
+
+def _scenario_payment(scenario: DemoScenario) -> RawPayment:
+    customer = FORM_CUSTOMERS[0]
+    laptop = laptop_id(customer)
+    unseen = f"unseen-device-{scenario.value}"
+    amount, device, ip = {
+        DemoScenario.BASELINE: (12_500, laptop, DemoSourceIp.HOME_US),
+        DemoScenario.HIGH_AMOUNT: (750_000, laptop, DemoSourceIp.HOME_US),
+        DemoScenario.NEW_DEVICE_HIGH_VALUE: (150_000, unseen, DemoSourceIp.HOME_US),
+        DemoScenario.LOCATION_SIGNAL: (
+            12_500,
+            laptop,
+            DemoSourceIp.HIGH_RISK_COUNTRY,
         ),
-        ip=(
-            IpContext(
-                ip_address="198.51.100.10",
-                country_code=country_code,
-                is_vpn=payment_request.vpn_or_proxy,
-                is_proxy=payment_request.vpn_or_proxy,
-            )
-            if payment_request.vpn_or_proxy or has_location_signal
-            else None
+        DemoScenario.PROXY_SIGNAL: (12_500, laptop, DemoSourceIp.OPEN_PROXY),
+        DemoScenario.COMBINED_SIGNALS: (
+            750_000,
+            unseen,
+            DemoSourceIp.HIGH_RISK_COUNTRY,
         ),
-        location=(
-            LocationContext(country_code="XZ", region="synthetic")
-            if has_location_signal
-            else None
-        ),
-        metadata={"synthetic": True, "region": payment_request.region.value},
+    }[scenario]
+    return RawPayment(
+        customer_id=customer,
+        amount_minor=amount,
+        currency="USD",
+        payment_method="mock_card",
+        device_id=device,
+        source_ip=ip.value,
+        billing_country="US",
+    )
+
+
+def _score_breakdown(decision: FraudDecision) -> tuple[DemoScoreItem, ...]:
+    assessment = decision.risk_assessment
+    return tuple(
+        DemoScoreItem(
+            rule_id=rule_id,
+            name=RULE_CATALOG.get(rule_id, (rule_id, ""))[0],
+            points=DEFAULT_RULE_WEIGHTS.get(rule_id, 0),
+            reason=reason,
+        )
+        for rule_id, reason in zip(
+            assessment.triggered_rule_ids, assessment.reasons, strict=False
+        )
+    )
+
+
+def _simulation_summary(items: list[DemoSimulatedPayment]) -> DemoSimulationSummary:
+    normal = [item for item in items if item.truth == TrafficLabel.NORMAL.value]
+    fraud = [item for item in items if item.truth != TrafficLabel.NORMAL.value]
+    patterns: dict[int, bool] = {}
+    for item in fraud:
+        patterns[item.group] = patterns.get(item.group, False) or item.flagged
+    return DemoSimulationSummary(
+        total=len(items),
+        normal_total=len(normal),
+        normal_flagged=sum(item.flagged for item in normal),
+        fraud_patterns_total=len(patterns),
+        fraud_patterns_caught=sum(patterns.values()),
+        fraud_payments_total=len(fraud),
+        fraud_payments_flagged=sum(item.flagged for item in fraud),
+    )
+
+
+def _rules_table_html() -> str:
+    rows = "".join(
+        f"<tr><td>{rule_id}</td><td>{name}</td><td>{trigger}</td>"
+        f"<td>+{DEFAULT_RULE_WEIGHTS[rule_id]}</td></tr>"
+        for rule_id, (name, trigger) in RULE_CATALOG.items()
+    )
+    policy = PolicyConfig()
+    bands = (
+        f"<tr><td>0&ndash;{policy.allow_max}</td><td>ALLOW</td>"
+        "<td>Payment captured</td></tr>"
+        f"<tr><td>{policy.allow_max + 1}&ndash;{policy.review_max}</td>"
+        "<td>REVIEW</td><td>Held for a person to review</td></tr>"
+        f"<tr><td>{policy.review_max + 1}&ndash;{policy.hold_max}</td>"
+        "<td>HOLD</td><td>Held, likely fraud</td></tr>"
+        f"<tr><td>{policy.hold_max + 1}&ndash;100</td><td>BLOCK</td>"
+        "<td>Payment blocked</td></tr>"
+    )
+    return (
+        '<table class="signal-table"><thead><tr><th>Rule</th><th>What it checks</th>'
+        "<th>Fires when</th><th>Points</th></tr></thead><tbody>"
+        f"{rows}</tbody></table>"
+        '<table class="signal-table"><thead><tr><th>Total score</th>'
+        "<th>Decision</th><th>Mock payment</th></tr></thead><tbody>"
+        f"{bands}</tbody></table>"
     )
 
 

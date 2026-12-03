@@ -6,6 +6,12 @@ from fraud_detection.ports.outbound.fraud_cases import (
     FraudCaseCreateResult,
     FraudCaseRepository,
 )
+from fraud_detection.ports.outbound.history import (
+    HistoryRecord,
+    IpIntelligence,
+    IpIntelligencePort,
+    TransactionHistoryPort,
+)
 from fraud_detection.ports.outbound.notifications import (
     NotificationProvider,
     NotificationProviderFailure,
@@ -33,6 +39,9 @@ __all__ = [
     "FraudCaseCreateOutcome",
     "FraudCaseCreateResult",
     "FraudCaseRepository",
+    "HistoryRecord",
+    "IpIntelligence",
+    "IpIntelligencePort",
     "PaymentRepository",
     "PaymentActionAuthorization",
     "PaymentActionPort",
@@ -40,5 +49,6 @@ __all__ = [
     "NotificationProvider",
     "NotificationProviderFailure",
     "RiskHistoryRepository",
+    "TransactionHistoryPort",
     "TransactionRepository",
 ]

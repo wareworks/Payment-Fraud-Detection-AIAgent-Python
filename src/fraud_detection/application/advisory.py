@@ -260,12 +260,13 @@ def _features(
         risk_score=decision.risk_assessment.risk_score,
         risk_level=decision.risk_assessment.risk_level,
         triggered_rule_count=len(rule_ids),
-        high_amount_signal=bool({"R002", "R006"} & rule_ids),
+        high_amount_signal=bool({"R002", "R006", "R021"} & rule_ids),
         new_device_signal=bool(context.device and context.device.is_new),
         network_risk_signal=bool(
-            context.ip and (context.ip.is_vpn or context.ip.is_proxy)
+            (context.ip and (context.ip.is_vpn or context.ip.is_proxy))
+            or "R020" in rule_ids
         ),
-        location_signal=context.location is not None,
+        location_signal=bool({"R014", "R022"} & rule_ids),
     )
 
 

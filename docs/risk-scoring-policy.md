@@ -41,6 +41,23 @@ Example:
 }
 ```
 
+## Default weights
+
+`fraud_detection/defaults.py` ships these weights for the reference rule set:
+
+| Rule | Points |
+| --- | --- |
+| R002 High amount | 25 |
+| R006 New device, high value | 30 |
+| R014 High-risk country | 35 |
+| R016 VPN or proxy | 20 |
+| R020 Rapid attempts | 45 |
+| R021 Unusual amount | 35 |
+| R022 Country mismatch | 25 |
+
+Weights are different on purpose: a VPN alone is weak evidence, rapid repeated
+attempts are strong. They are starting points to tune on real data.
+
 ## Policy decisions
 
 `PolicyEngine` uses a distinct `PolicyConfig` with defaults `allow_max=39`,

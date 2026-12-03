@@ -3,7 +3,11 @@
 from dataclasses import dataclass
 from typing import Protocol
 
-from fraud_detection.contracts.v1 import FraudDecision, TransactionContext
+from fraud_detection.contracts.v1 import (
+    FraudDecision,
+    TransactionContext,
+    TransactionRequest,
+)
 from fraud_detection.domain import Transaction
 
 
@@ -46,3 +50,18 @@ class TransactionAssessmentPort(Protocol):
         context: TransactionContext,
         analysis_context: AnalysisContext | None = None,
     ) -> FraudDecision: ...
+
+
+class SignalEnrichmentPort(Protocol):
+    """Derive fraud signals from raw request facts and remember each attempt."""
+
+    def enrich(
+        self, request: TransactionRequest, tenant_id: str
+    ) -> TransactionRequest: ...
+
+    def record(
+        self,
+        tenant_id: str,
+        request: TransactionRequest,
+        decision: FraudDecision,
+    ) -> None: ...

@@ -7,20 +7,28 @@ payment gateway, cloud provider, or vendor.
 ## Current status: local prototype
 
 This repository contains a reusable Python fraud-analysis core and a
-Docker-first, synthetic-only web demo. The core includes versioned request
-contracts, configurable deterministic rules and risk scoring, a policy layer,
-tenant-bound API authentication, case and event-processing ports, and
-mock/reference adapters. The demo provides a payment form, persisted synthetic
-attempt/event/outbox history, and an optional asynchronous Qwen3:8B advisory
-whose recommendation is displayed separately from deterministic policy.
+Docker-first, synthetic-only web demo. The agent detects fraud on its own: a host
+application sends raw facts (customer, amount, device, IP address, billing
+country) and the agent derives the risk signals itself from the customer's history
+and IP intelligence, then scores the payment and explains the result. It has seven
+deterministic rules (high amount, new device, high-risk country, VPN or proxy, rapid
+attempts, unusual amount for the customer, country mismatch), weighted scoring, a
+policy layer, versioned request contracts, tenant-bound API authentication, case and
+event-processing ports, and mock/reference adapters. The demo provides a payment
+form, example payments, a score breakdown, a production-traffic simulator that
+scores the agent against hidden fraud patterns, persisted synthetic history, and an
+optional asynchronous Qwen3:8B advisory shown separately from the deterministic
+decision. See [how detection works](docs/detection.md) and the
+[review guide](docs/review-guide.md).
 
 This is an early prototype for review, not an enterprise-ready fraud service.
 The demo has no real payment gateway, email delivery, or production customer
 data. Its model suggestion cannot authorize or execute payment actions; the
 simulated payment result is controlled by deterministic policy and a mock
 gateway. PostgreSQL/SQL Server/MongoDB, external event brokers and notification
-providers, production identity/key lifecycle, deployment controls, velocity
-analysis, and calibrated production fraud models are not implemented. The
+providers, production identity/key lifecycle, deployment controls, a real
+geolocation/VPN data feed, cross-customer linking, and calibrated production fraud
+models are not implemented. The
 case, alert, and audit adapters are in-memory; demo payment/event/outbox
 records are local SQLite data. See the [architecture guide](docs/architecture.md)
 and [demo limitations](docs/local-demo.md#safety-and-limitations).
@@ -45,7 +53,7 @@ Open [http://127.0.0.1:8000/demo](http://127.0.0.1:8000/demo). The demo
 application is built and run by this repository's `Dockerfile` and
 `compose.yaml`; these files do not create or configure Ollama. Automatic LLM
 advice expects the already-running host Ollama service and the `qwen3:8b`
-model. Inference was measured at about 87 seconds cold and 19.7 seconds warm
+model (`docker exec ollama ollama pull qwen3:8b`). Inference was measured at about 87 seconds cold and 19.7 seconds warm
 on the inspected CPU-only Ollama setup, so advice is asynchronous and may be
 slow. If Ollama is unavailable or returns invalid output, the UI falls back to
 manual review. For setup, smoke checks, data persistence, model configuration,
@@ -104,7 +112,10 @@ documented in [docs/local-demo.md](docs/local-demo.md).
 The local Ollama advisory, selected model, safety boundary, smoke test, and
 measured runtime limits are documented in
 [docs/local-llm-advisory.md](docs/local-llm-advisory.md).
-The initial rule set and configuration are documented in
+How the agent derives signals from raw facts and how to use it in an application
+is documented in [docs/detection.md](docs/detection.md); a 10-minute test
+walkthrough is in [docs/review-guide.md](docs/review-guide.md).
+The rule set and configuration are documented in
 [docs/fraud-rules.md](docs/fraud-rules.md).
 Scoring bands and policy thresholds are documented in
 [docs/risk-scoring-policy.md](docs/risk-scoring-policy.md).

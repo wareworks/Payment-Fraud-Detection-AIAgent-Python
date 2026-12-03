@@ -1,14 +1,19 @@
 """Configurable, deterministic fraud rules."""
 
 from fraud_detection.rules.builtin import (
+    AmountAnomalyRule,
+    GeoMismatchRule,
     HighRiskCountryRule,
     HighTransactionAmountRule,
     MissingCurrencyThresholdError,
     NewDeviceHighValueRule,
     SuspiciousIpRule,
+    VelocityRule,
     build_rule_engine,
 )
 from fraud_detection.rules.config import (
+    AmountAnomalyConfig,
+    GeoMismatchConfig,
     HighRiskCountryConfig,
     HighTransactionAmountConfig,
     NewDeviceHighValueConfig,
@@ -16,11 +21,16 @@ from fraud_detection.rules.config import (
     RuleSet,
     RuleSeverity,
     SuspiciousIpConfig,
+    VelocityConfig,
 )
 from fraud_detection.rules.engine import FraudRule, RuleEngine
 from fraud_detection.rules.models import RuleEvaluation, RuleMatch
 
 __all__ = [
+    "AmountAnomalyConfig",
+    "AmountAnomalyRule",
+    "GeoMismatchConfig",
+    "GeoMismatchRule",
     "FraudRule",
     "HighRiskCountryConfig",
     "HighRiskCountryRule",
@@ -37,5 +47,7 @@ __all__ = [
     "RuleSet",
     "SuspiciousIpConfig",
     "SuspiciousIpRule",
+    "VelocityConfig",
+    "VelocityRule",
     "build_rule_engine",
 ]

@@ -24,6 +24,11 @@ interactive documentation at `/docs`.
 
 ### Analyze
 
+When the app is composed with a `SignalEnricher` (the local demo and
+`build_default_pipeline` do this), send raw facts only. Device novelty, IP country,
+VPN/proxy, velocity and amount-versus-history signals are derived server-side and
+any caller-supplied value for them is overwritten. See [detection.md](detection.md).
+
 The request and response schemas are the `TransactionRequest` and
 `FraudDecision` models documented in [contracts-v1.md](contracts-v1.md).
 Invalid request bodies receive FastAPI's standard `422` validation response.

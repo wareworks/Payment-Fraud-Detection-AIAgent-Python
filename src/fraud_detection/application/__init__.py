@@ -36,11 +36,12 @@ from fraud_detection.application.event_processing import (
     EventProcessingStatus,
 )
 from fraud_detection.application.pipeline import (
+    AnalysisOutcome,
     TenantIdentityMismatch,
     TransactionAnalysisError,
     TransactionAnalysisPipeline,
 )
-from fraud_detection.application.ports import AnalysisContext
+from fraud_detection.application.ports import AnalysisContext, SignalEnrichmentPort
 
 __all__ = [
     "AgentReasonCode",
@@ -54,6 +55,7 @@ __all__ = [
     "AdvisoryStatus",
     "AgentDecision",
     "AnalysisContext",
+    "AnalysisOutcome",
     "AssessmentComponents",
     "AssessmentCorrelationError",
     "EventConsumer",
@@ -68,6 +70,7 @@ __all__ = [
     "FraudCaseTransitionRejected",
     "LLMRecommendation",
     "RuleBasedTransactionAssessor",
+    "SignalEnrichmentPort",
     "TenantAssessmentConfigurationError",
     "TenantIdentityMismatch",
     "TransactionAnalysisError",

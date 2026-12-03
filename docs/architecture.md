@@ -51,6 +51,17 @@ abstract outbound ports; the domain remains independent. Integrations are
 selected and wired by an outer composition layer, not discovered or imported
 by the core.
 
+## Automatic signal detection
+
+`fraud_detection.detection.SignalEnricher` implements the application's
+`SignalEnrichmentPort`. `TransactionAnalysisPipeline` calls it before assessment to
+derive device, IP, velocity and amount signals from raw request facts, and after
+assessment to record the attempt. It depends only on the `TransactionHistoryPort`
+and `IpIntelligencePort` outbound ports; `adapters.outbound.history` (in-memory and
+SQLite) and `adapters.outbound.ipintel` (static table) are the reference adapters.
+`fraud_detection.defaults.build_default_pipeline` composes the whole agent. See
+[detection.md](detection.md).
+
 ## Adding integrations
 
 Define a small, typed contract at the port boundary based on the core's need.
