@@ -1,0 +1,11 @@
+schema_version: 1
+max_retries: 1
+channels:
+  - channel_id: mock-review
+    enabled: false
+    event_types:
+      - CRITICAL_FRAUD
+      - PAYMENT_BLOCKED
+    severities:
+      - HIGH
+      - CRITICAL

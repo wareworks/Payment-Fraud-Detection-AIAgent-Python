@@ -1,0 +1,52 @@
+services:
+  fraud-demo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: payment-fraud-detection-demo:local
+    init: true
+    environment:
+      FRAUD_DEMO_HOST: 0.0.0.0
+      FRAUD_DEMO_PORT: "8000"
+      FRAUD_DEMO_DATA_DIR: /var/lib/fraud-demo
+      FRAUD_DEMO_TRUSTED_CLIENT_CIDRS: ${FRAUD_DEMO_DOCKER_SUBNET:-172.29.0.0/24}
+      FRAUD_DEMO_AUTOMATIC_ADVISORY: ${FRAUD_DEMO_AUTOMATIC_ADVISORY:-1}
+      FRAUD_OLLAMA_BASE_URL: ${FRAUD_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      FRAUD_OLLAMA_ALLOW_HOST_GATEWAY: "1"
+      FRAUD_OLLAMA_MODEL: ${FRAUD_OLLAMA_MODEL:-qwen3:8b}
+      FRAUD_OLLAMA_TIMEOUT_SECONDS: ${FRAUD_OLLAMA_TIMEOUT_SECONDS:-120}
+      FRAUD_OLLAMA_CONTEXT_WINDOW: ${FRAUD_OLLAMA_CONTEXT_WINDOW:-4096}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${DEMO_HOST_PORT:-8000}:8000"
+    volumes:
+      - fraud-demo-data:/var/lib/fraud-demo
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; [urllib.request.urlopen('http://127.0.0.1:8000/health/' + path, timeout=2).read() for path in ('live', 'ready')]"
+      interval: 10s
+      timeout: 3s
+      start_period: 10s
+      retries: 5
+    networks:
+      - fraud-demo
+
+volumes:
+  fraud-demo-data:
+
+networks:
+  fraud-demo:
+    ipam:
+      config:
+        - subnet: ${FRAUD_DEMO_DOCKER_SUBNET:-172.29.0.0/24}
